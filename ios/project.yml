@@ -1,0 +1,35 @@
+# XcodeGen spec. Build Frameworks/Mobilebridge.xcframework first (see README.md).
+name: DNSBridge
+options:
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+targets:
+  DNSBridge:
+    type: application
+    platform: iOS
+    sources: [DNSBridge]
+    dependencies:
+      - framework: Frameworks/Mobilebridge.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+      - sdk: Security.framework
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: DNSBridge
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: Used only if a resolver you enter is on your local network.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.example.dnsbridge
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"

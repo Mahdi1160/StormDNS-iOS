@@ -149,6 +149,9 @@ type Client struct {
 
 	// SOCKS5 brute-force rate limiter
 	socksRateLimit *socksRateLimiter
+
+	// Optional lifecycle observer, see state_hook.go.
+	stateHook func(state string, err error)
 }
 
 // clientStreamTXPacket represents a queued packet pending transmission or retransmission.
@@ -430,6 +433,7 @@ func (c *Client) Run(ctx context.Context) error {
 		default:
 			if !c.successMTUChecks {
 				var mtuErr error
+				c.emitState(StateScanning, nil)
 				if c.connectionsHavePreknownMTU && !c.logBasedMTUVerify && !c.autoQueryEnabled() {
 					mtuErr = c.applyPreknownMTUsFromLog(ctx)
 					if mtuErr != nil {
@@ -451,6 +455,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 				if mtuErr != nil {
 					c.log.Errorf("<red>MTU tests failed: %v</red>", mtuErr)
+					c.emitState(StateScanning, mtuErr)
 					c.successMTUChecks = false
 					select {
 					case <-ctx.Done():
@@ -464,6 +469,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 				if c.syncedUploadMTU <= 0 || c.syncedDownloadMTU <= 0 {
 					c.successMTUChecks = false
+					c.emitState(StateScanning, ErrNoValidConnections)
 					c.log.Errorf("<red>❌ MTU tests failed: Upload MTU: %d, Download MTU: %d</red>", c.syncedUploadMTU, c.syncedDownloadMTU)
 					select {
 					case <-ctx.Done():
@@ -494,7 +500,9 @@ func (c *Client) Run(ctx context.Context) error {
 					retries = 3
 				}
 
+				c.emitState(StateInitializing, nil)
 				if err := c.InitializeSession(retries); err != nil {
+					c.emitState(StateInitializing, err)
 					sessionInitRetryFailures++
 					sessionInitRetryDelay = c.nextSessionInitRetryDelay(sessionInitRetryFailures)
 					c.log.Errorf("<red>❌ Session initialization failed: %v</red>", err)
@@ -524,6 +532,7 @@ func (c *Client) Run(ctx context.Context) error {
 				}
 
 				c.ensureLocalDNSCachePersistence(ctx)
+				c.emitState(StateConnected, nil)
 			}
 
 			select {
@@ -532,6 +541,7 @@ func (c *Client) Run(ctx context.Context) error {
 				c.StopAsyncRuntime()
 				return nil
 			case <-c.sessionResetSignal:
+				c.emitState(StateInitializing, nil)
 				c.StopAsyncRuntime()
 				if c.autoMTURescanPending.Swap(false) {
 					c.successMTUChecks = false

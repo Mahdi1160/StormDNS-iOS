@@ -1,0 +1,149 @@
+name: iOS engine PoC
+
+on:
+  push:
+    branches: [ios-poc]
+  pull_request:
+    branches: [ios-poc, main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27.5"
+  # golang.org/x/mobile commit of 2026-12-09 (gomobile and gobind).
+  XMOBILE_VERSION: "8278c22f72ca5265d495839eebb0f0512978cd6e"
+  XCODE_APP: /Applications/Xcode_26.6.app
+  XCODEGEN_VERSION: "2.46.0"
+  XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+  IOS_MIN: "15.0"
+  GOTOOLCHAIN: local
+
+jobs:
+  go-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: gofmt (files added by this PoC)
+        run: |
+          out="$(gofmt -l mobilebridge internal/client/state_hook.go internal/config/client_resolvers_strict*.go)"
+          test -z "$out" || { echo "$out"; exit 1; }
+      - name: go vet, test, race
+        shell: bash
+        run: |
+          mkdir -p build/logs
+          go vet ./... 2>&1 | tee build/logs/go-vet.log
+          go test -count=1 ./... 2>&1 | tee build/logs/go-test.log
+          go test -count=1 -race ./mobilebridge ./internal/client ./internal/config 2>&1 | tee build/logs/go-race.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: go-test-logs
+          path: build/logs
+
+  ios:
+    needs: go-tests
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Select Xcode and record versions
+        shell: bash
+        run: |
+          mkdir -p build/logs build/out
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "runner image: ${ImageOS:-?} ${ImageVersion:-?}"
+            go version
+            xcodebuild -version
+            echo "x/mobile: $XMOBILE_VERSION"
+            echo "XcodeGen: $XCODEGEN_VERSION"
+            echo "iOS deployment target: $IOS_MIN"
+            echo "Signing: NONE (artifacts are unsigned)"
+          } | tee build/out/build-info.txt
+
+      - name: Install pinned gomobile
+        shell: bash
+        run: |
+          # Adds x/mobile to go.mod in this checkout only; nothing is committed.
+          go get "golang.org/x/mobile/bind@$XMOBILE_VERSION" 2>&1 | tee build/logs/go-get-mobile.log
+          go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          "$(go env GOPATH)/bin/gomobile" init
+          git diff -- go.mod go.sum > build/out/go-mod-for-bind.diff
+
+      - name: Bind a trivial package (toolchain check)
+        shell: bash
+        run: |
+          mkdir -p cismoke
+          printf 'package cismoke\n\nfunc Ping() string { return "pong" }\n' > cismoke/ping.go
+          gomobile bind -v -target=ios/arm64 -iosversion="$IOS_MIN" \
+            -o "$RUNNER_TEMP/Smoke.xcframework" ./cismoke 2>&1 | tee build/logs/bind-smoke.log
+          rm -rf cismoke
+
+      - name: Bind the bridge (device and simulator, arm64)
+        shell: bash
+        run: |
+          gomobile bind -v -target=ios/arm64,iossimulator/arm64 -iosversion="$IOS_MIN" \
+            -o ios/Frameworks/Mobilebridge.xcframework ./mobilebridge 2>&1 | tee build/logs/bind.log
+
+      - name: Generate the Xcode project
+        shell: bash
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate --spec ios/project.yml
+
+      - name: Build the app for a device, unsigned
+        shell: bash
+        run: |
+          xcodebuild -project ios/DNSBridge.xcodeproj -scheme DNSBridge -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build/logs/xcodebuild-device.log
+
+      - name: Check architecture and minimum iOS version
+        shell: bash
+        run: |
+          binary=build/dd/Build/Products/Release-iphoneos/DNSBridge.app/DNSBridge
+          {
+            xcrun lipo -archs "$binary"
+            xcrun vtool -show-build "$binary"
+          } | tee build/logs/binary-info.log
+          test "$(xcrun lipo -archs "$binary")" = "arm64"
+          xcrun vtool -show-build "$binary" | grep -Eq "minos +$IOS_MIN"
+
+      - name: Build the app for the simulator
+        shell: bash
+        run: |
+          xcodebuild -project ios/DNSBridge.xcodeproj -scheme DNSBridge -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build/logs/xcodebuild-simulator.log
+
+      - name: Package
+        shell: bash
+        run: |
+          ditto -c -k --keepParent ios/Frameworks/Mobilebridge.xcframework build/out/Mobilebridge.xcframework.zip
+          ditto -c -k --keepParent build/dd/Build/Products/Release-iphoneos/DNSBridge.app build/out/DNSBridge-UNSIGNED.app.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-unsigned-build
+          path: build/out
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-build-logs
+          path: build/logs

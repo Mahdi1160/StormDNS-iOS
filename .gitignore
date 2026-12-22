@@ -23,3 +23,9 @@ logs/
 build/
 .gocache
 .bench/
+
+# iOS PoC build outputs
+ios/Frameworks/
+ios/Generated/
+ios/*.xcodeproj
+build/
