@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 env:
-  GO_VERSION: "1.27.5"
+  # Stay on Go 1.26 while iOS 15 is supported: Go 1.27 dropped macOS 12, the
+  # Darwin release of the same generation.
+  GO_VERSION: "1.26.12"
   # golang.org/x/mobile commit of 2026-12-09 (gomobile and gobind).
   XMOBILE_VERSION: "8278c22f72ca5265d495839eebb0f0512978cd6e"
   XCODE_APP: /Applications/Xcode_26.6.app
@@ -139,6 +141,82 @@ jobs:
         run: |
           ditto -c -k --keepParent ios/Frameworks/Mobilebridge.xcframework build/out/Mobilebridge.xcframework.zip
           ditto -c -k --keepParent build/dd/Build/Products/Release-iphoneos/DNSBridge.app build/out/DNSBridge-UNSIGNED.app.zip
+
+      - name: Package and verify the unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/dd/Build/Products/Release-iphoneos/DNSBridge.app
+          out=build/ipa
+          ipa="$out/DNSBridge-UNSIGNED.ipa"
+          report="$out/ipa-verification.txt"
+          mkdir -p "$out"
+          fail() { echo "::error::IPA check failed: $*"; exit 1; }
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist"; }
+
+          plutil -lint "$app/Info.plist"
+          bundle_id="$(plist CFBundleIdentifier)"
+          executable="$(plist CFBundleExecutable)"
+          minimum="$(plist MinimumOSVersion)"
+          test -x "$app/$executable" || fail "main executable missing or not executable"
+          archs="$(xcrun lipo -archs "$app/$executable")"
+          build="$(xcrun vtool -show-build "$app/$executable")"
+          test "$archs" = "arm64" || fail "architectures are $archs"
+          test "$minimum" = "$IOS_MIN" || fail "MinimumOSVersion is $minimum"
+          echo "$build" | grep -Eq "platform +IOS$" || fail "not a physical-device build"
+          echo "$build" | grep -Eq "minos +$IOS_MIN$" || fail "executable minos is not $IOS_MIN"
+
+          # No profile, certificate signature, or input data may be in the bundle.
+          forbidden="$(find "$app" \( -name '*.mobileprovision' -o -name _CodeSignature -o -name '*.p12' \
+            -o -name '*.toml' -o -name 'client_resolvers*' \) -print)"
+          test -z "$forbidden" || fail "unexpected files: $forbidden"
+          if grep -raEq 'stormdns://[A-Za-z0-9_-]{20,}' "$app"; then fail "a profile URI is embedded"; fi
+          # The linker may add a certificate-less ad-hoc stamp; anything else fails.
+          if signature="$(codesign -dvv "$app/$executable" 2>&1)"; then
+            echo "$signature" | grep -q '^Signature=adhoc' || fail "executable carries a real signature"
+            echo "$signature" | grep -q '^Authority=' && fail "executable carries a certificate"
+            signing="linker ad-hoc stamp only (no certificate, no profile)"
+          else
+            echo "$signature" | grep -q 'not signed at all' || fail "cannot read signature state"
+            signing="not signed at all"
+          fi
+
+          staging="$(mktemp -d)"
+          mkdir "$staging/Payload"
+          ditto "$app" "$staging/Payload/DNSBridge.app"
+          ditto -c -k --norsrc --noextattr --keepParent "$staging/Payload" "$ipa"
+
+          # Verify the archive itself, not only the input to it.
+          unzip -tq "$ipa"
+          if unzip -Z1 "$ipa" | grep -v '^Payload/'; then fail "entries outside Payload/"; fi
+          check="$(mktemp -d)"
+          unzip -q "$ipa" -d "$check"
+          test "$(find "$check/Payload" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 || fail "Payload must hold one app"
+          diff -r "$app" "$check/Payload/DNSBridge.app" || fail "contents differ from the built app"
+          test -x "$check/Payload/DNSBridge.app/$executable" || fail "executable bit lost"
+
+          frameworks="$(find "$app" -name '*.framework' -o -name '*.dylib' | sed "s#^$app/##" | tr '\n' ' ')"
+          {
+            echo "file: $(basename "$ipa") (UNSIGNED: sign it before installing)"
+            echo "sha256: $(shasum -a 256 "$ipa" | cut -d' ' -f1)"
+            echo "bytes: $(stat -f %z "$ipa")"
+            echo "bundle identifier: $bundle_id"
+            echo "executable: $executable ($archs)"
+            echo "minimum iOS: $minimum (Info.plist and executable)"
+            echo "signing: $signing"
+            echo "embedded frameworks: ${frameworks:-none (the Go bridge is linked statically)}"
+            echo "built with: $(go version | cut -d' ' -f3), commit $GITHUB_SHA"
+          } | tee "$report"
+          cp "$report" build/logs/
+          unzip -Z1 "$ipa" | tee build/logs/ipa-contents.log
+          while IFS= read -r line; do echo "::notice title=IPA check::$line"; done < "$report"
+          { echo '### Unsigned IPA'; echo '```'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-unsigned-ipa
+          path: build/ipa
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v7
         with:

@@ -19,8 +19,9 @@ profile provider. StormDNS is MIT licensed, see `../LICENSE`.
 1. On GitHub, enable Actions for your fork (forks have them off by default).
 2. Push to `ios-poc`. (The manual "Run workflow" button appears only once the
    workflow file is also on the default branch.)
-3. Download `ios-unsigned-build` from the run: the XCFramework, the **unsigned**
-   app and `build-info.txt`.
+3. Download `ios-unsigned-ipa` from the run for a phone (unzip it to get the
+   **unsigned** `.ipa`). `ios-unsigned-build` holds the XCFramework, the app
+   and `build-info.txt`.
 
 ## Installing on an iPhone
 
